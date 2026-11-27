@@ -1,0 +1,64 @@
+"""请求体的 Pydantic 校验：录入分值一律为非负整数（StrictInt，拒绝小数/字符串/布尔）。"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator
+
+QuestionId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+TeacherId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+NonNegScore = Annotated[StrictInt, Field(ge=0)]
+
+
+class QuestionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: QuestionId
+    max_score: Annotated[StrictInt, Field(ge=1)]  # 小题满分至少 1 分
+
+
+class ConfigIn(BaseModel):
+    """设置考试配置：各小题满分 + 统一分差阈值。全卷满分至多 100。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: NonNegScore
+    questions: Annotated[list[QuestionIn], Field(min_length=1)]
+
+    @field_validator("questions")
+    @classmethod
+    def unique_question_ids(cls, value: list[QuestionIn]) -> list[QuestionIn]:
+        ids = [q.question_id for q in value]
+        if len(ids) != len(set(ids)):
+            raise ValueError("小题号重复")
+        return value
+
+
+class ReportIn(BaseModel):
+    """初报：总分 + 可选的已填小题分。已填部分必须能凑出总分，否则整次退回。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    teacher_id: TeacherId
+    total: NonNegScore
+    subs: dict[QuestionId, NonNegScore] = Field(default_factory=dict)
+
+
+class SupplementIn(BaseModel):
+    """补分：只填缺项，且补后仍须凑得出初报总分，否则整次退回。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    teacher_id: TeacherId
+    subs: Annotated[dict[QuestionId, NonNegScore], Field(min_length=1)]
+
+
+class ArbitrationIn(BaseModel):
+    """第三位老师对某小题的裁定分。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    teacher_id: TeacherId
+    question_id: QuestionId
+    score: NonNegScore
