@@ -76,3 +76,49 @@ class Arbitration(Base):
     teacher_id = Column(String(64), nullable=False)
     score = Column(Integer, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ClaimItem(Base):
+    """领题清单项：组长按优先顺序登记（position 越小越优先），每卷每题至多一项。"""
+
+    __tablename__ = "claim_item"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    position = Column(Integer, nullable=False)  # 优先顺序（0 起）
+    paper_id = Column(String(64), ForeignKey("paper.paper_id"), nullable=False)
+    question_id = Column(String(50), ForeignKey("question.question_id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("paper_id", "question_id", name="uq_claim_item_paper_question"),
+    )
+
+
+class ClaimTeacher(Base):
+    """支援老师登记：本轮额度（成功领单即占，裁完仍计入，不退还）。"""
+
+    __tablename__ = "claim_teacher"
+
+    teacher_id = Column(String(64), primary_key=True)
+    quota = Column(Integer, nullable=False)
+
+
+class ClaimTeacherCapability(Base):
+    """支援老师能裁的小题号。"""
+
+    __tablename__ = "claim_teacher_capability"
+
+    teacher_id = Column(String(64), ForeignKey("claim_teacher.teacher_id"), primary_key=True)
+    question_id = Column(String(50), ForeignKey("question.question_id"), primary_key=True)
+
+
+class ClaimOrder(Base):
+    """领单：成功领题即占额度。item_id 唯一 —— 同一卷题只发一单。"""
+
+    __tablename__ = "claim_order"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    item_id = Column(Integer, ForeignKey("claim_item.id"), unique=True, nullable=False)
+    teacher_id = Column(String(64), ForeignKey("claim_teacher.teacher_id"), nullable=False)
+    status = Column(String(10), nullable=False, default="active")  # active=已领未裁 / used=已凭单裁定
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

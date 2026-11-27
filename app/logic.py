@@ -156,3 +156,60 @@ def to_number(value: Fraction) -> int | float:
     if value.denominator == 1:
         return value.numerator
     return float(value)
+
+
+# ------------------------------------------------------------ 领题派单
+
+
+def max_matching_size(adj: dict, capacity: dict) -> int:
+    """二分图最大匹配：左侧待领题（各 1 份），右侧老师（容量 = 剩余额度）。
+
+    adj: {题 key: 可领老师 id 集合}；capacity: {老师 id: 剩余额度}。
+    返回最多还能派几题。老师节点按剩余额度复制为单位容量后跑标准增广路。
+    """
+    units: list = []
+    for teacher, cap in capacity.items():
+        units.extend([teacher] * min(cap, len(adj)))  # 超过待领题数的额度用不上
+    match_unit = [-1] * len(units)  # 单位容量 -> 题 key
+
+    def augment(item, seen: set) -> bool:
+        for u, teacher in enumerate(units):
+            if u in seen or teacher not in adj[item]:
+                continue
+            seen.add(u)
+            if match_unit[u] == -1 or augment(match_unit[u], seen):
+                match_unit[u] = item
+                return True
+        return False
+
+    matched = 0
+    for item in adj:
+        if augment(item, set()):
+            matched += 1
+    return matched
+
+
+def choose_claim_item(ordered_items: list, remaining: dict, claimer: str):
+    """按清单顺序选第一道"当前老师能领、且领后仍能达到可派上限"的题。
+
+    ordered_items: [(题 key, 可领老师集合)]，已按清单优先顺序排好；
+    remaining: {老师 id: 剩余额度}；claimer: 当前领题老师。
+    返回 (题 key 或 None, 当前可派上限)。领不到时上限照旧返回，便于提示。
+
+    「领后仍能达到上限」：试派该题（题出列、当前老师额度减一）后，
+    剩余题目与老师仍能凑出 上限-1 对，即把这道算上仍能达到原上限。
+    """
+    adj = {key: eligible for key, eligible in ordered_items}
+    capacity = {t: r for t, r in remaining.items() if r > 0}
+    limit = max_matching_size(adj, capacity)
+    for key, eligible in ordered_items:
+        if claimer not in eligible or remaining.get(claimer, 0) <= 0:
+            continue
+        rest_adj = {k: v for k, v in adj.items() if k != key}
+        rest_cap = dict(capacity)
+        rest_cap[claimer] = rest_cap.get(claimer, 0) - 1
+        if rest_cap[claimer] <= 0:
+            del rest_cap[claimer]
+        if max_matching_size(rest_adj, rest_cap) == limit - 1:
+            return key, limit
+    return None, limit

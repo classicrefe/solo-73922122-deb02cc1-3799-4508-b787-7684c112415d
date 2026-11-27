@@ -3,13 +3,18 @@
 流程：设配置 -> 两位老师初报（总分 + 可填的小题分）-> 复核查看分歧
 -> 必超阈值的小题交第三位老师裁定 -> 补分（只填缺项，须凑得出原总分）
 -> 细分和所需裁定齐全后出总分（超差项用裁定分，其余取双评均分）。
+
+领题：组长登记优先清单（已确认超差且未裁定的题）与支援老师能裁题号、
+本轮额度；老师领题时按待领题目与所有老师剩余额度算最多还能派几题，
+按清单顺序发第一道能领且领后仍达该上限的题；清单内裁定须凭本人领单。
 """
 
 from __future__ import annotations
 
+import threading
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Path, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -27,11 +32,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="双评复核 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "两位老师背对背评同一匿名卷：先记总分也能查分歧。"
         "逐小题按所有合法补法判断分差——必超阈值的交第三位老师裁定，"
         "必不超过的免复核，其余提示补分；细分和所需裁定齐全后出总分。"
+        "争议题可由组长登记领题清单，支援老师按额度领题、凭本人领单裁定。"
     ),
     lifespan=lifespan,
 )
@@ -358,6 +364,28 @@ def submit_arbitration(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "该小题已有裁定，补分后照用，不可更改"
         )
+    # 领题清单联动：清单内题目须凭本人领单提交；清单外照常（不可带领单）
+    listed = (
+        db.query(models.ClaimItem)
+        .filter_by(paper_id=paper_id, question_id=body.question_id)
+        .one_or_none()
+    )
+    claim_order = None
+    if listed is not None:
+        if body.claim_id is None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "该小题已列入领题清单，须凭本人领单提交裁定（请带 claim_id）",
+            )
+        claim_order = db.get(models.ClaimOrder, body.claim_id)
+        if claim_order is None or claim_order.item_id != listed.id:
+            raise HTTPException(422, f"领单 {body.claim_id} 与该题不符")
+        if claim_order.teacher_id != body.teacher_id:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "清单内裁定须凭本人领单提交")
+        if claim_order.status != "active":
+            raise HTTPException(status.HTTP_409_CONFLICT, "该领单已使用")
+    elif body.claim_id is not None:
+        raise HTTPException(422, "该小题不在领题清单内，无需领单，请去掉 claim_id 直接提交")
     item = next(i for i in state["result"]["questions"] if i["question_id"] == body.question_id)
     if item["status"] != logic.NEEDS_ARBITRATION:
         raise HTTPException(
@@ -371,13 +399,218 @@ def submit_arbitration(
         score=body.score,
     )
     db.add(arb)
+    if claim_order is not None:
+        claim_order.status = "used"  # 裁完仍计入本轮用量，额度不退还
     db.commit()
     return {
         "paper_id": paper_id,
         "question_id": body.question_id,
         "teacher_id": body.teacher_id,
         "score": body.score,
+        "claim_id": claim_order.id if claim_order is not None else None,
     }
+
+
+# ---------------------------------------------------------------- 领题
+
+CLAIM_LOCK = threading.Lock()  # 并发领取串行判断：按生效顺序，同一卷题只发一单
+
+
+def build_claim_state(db: Session) -> dict:
+    """汇总领题状态：清单、领单、支援老师、剩余额度、待领项及各项可领老师。
+
+    可领 = 能裁该题号 且 非该卷原评老师；剩余额度 = 本轮额度 - 已领单数
+    （成功领单即占额度，裁完仍计入，不退还）。
+    """
+    items = db.query(models.ClaimItem).order_by(models.ClaimItem.position).all()
+    orders = db.query(models.ClaimOrder).all()
+    teachers = db.query(models.ClaimTeacher).all()
+    caps: dict[str, set] = {}
+    for row in db.query(models.ClaimTeacherCapability).all():
+        caps.setdefault(row.teacher_id, set()).add(row.question_id)
+    usage: dict[str, int] = {}
+    for order in orders:
+        usage[order.teacher_id] = usage.get(order.teacher_id, 0) + 1
+    remaining = {t.teacher_id: t.quota - usage.get(t.teacher_id, 0) for t in teachers}
+    claimed_ids = {o.item_id for o in orders}
+    pending = [i for i in items if i.id not in claimed_ids]
+    graders: dict[str, set] = {i.paper_id: set() for i in pending}
+    if graders:
+        for r in db.query(models.Report).filter(models.Report.paper_id.in_(list(graders))).all():
+            graders[r.paper_id].add(r.teacher_id)
+    teacher_ids = {t.teacher_id for t in teachers}
+    eligible = {
+        i.id: {
+            tid
+            for tid in teacher_ids
+            if i.question_id in caps.get(tid, set()) and tid not in graders[i.paper_id]
+        }
+        for i in pending
+    }
+    return {
+        "items": items,
+        "orders": orders,
+        "teachers": teachers,
+        "caps": caps,
+        "usage": usage,
+        "remaining": remaining,
+        "pending": pending,
+        "eligible": eligible,
+    }
+
+
+def current_dispatch_limit(state: dict) -> int:
+    """按待领题目和所有老师的剩余额度，算最多还能派几题。"""
+    adj = {item.id: state["eligible"][item.id] for item in state["pending"]}
+    capacity = {t: r for t, r in state["remaining"].items() if r > 0}
+    return logic.max_matching_size(adj, capacity)
+
+
+@app.put(
+    "/claim-list",
+    summary="组长登记领题清单（按优先顺序至多 30 项）与支援老师能裁题号、本轮额度",
+)
+def put_claim_list(body: schemas.ClaimListIn, db: Session = Depends(get_db)):
+    if db.query(models.ClaimItem).count() > 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, "本轮领题清单已登记，不可重复登记")
+    _, questions = require_config(db)
+    qmap = {q.question_id: q for q in questions}
+    for t in body.teachers:
+        unknown = [qid for qid in t.question_ids if qid not in qmap]
+        if unknown:
+            raise HTTPException(
+                422, f"老师 {t.teacher_id} 的能裁题号 {unknown} 不在考试配置内，整批退回"
+            )
+    # 逐项校验：只收已确认超差（必超阈值）且未裁定的题；任一项不合格则整批退回
+    for item in body.items:
+        label = f"卷 {item.paper_id} 小题 {item.question_id}"
+        if db.get(models.Paper, item.paper_id) is None:
+            raise HTTPException(422, f"{label}：卷号不存在，整批退回")
+        if item.question_id not in qmap:
+            raise HTTPException(422, f"{label}：未知小题号，整批退回")
+        if len(get_reports(db, item.paper_id)) < 2:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"{label}：两位老师尚未全部初报，无法确认超差，整批退回",
+            )
+        if item.question_id in get_arbitrations(db, item.paper_id):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, f"{label}：已收裁定，不收入清单，整批退回"
+            )
+        _, state, _, _ = resolve_current(db, item.paper_id)
+        current = next(
+            i for i in state["result"]["questions"] if i["question_id"] == item.question_id
+        )
+        if current["status"] != logic.NEEDS_ARBITRATION:
+            raise HTTPException(
+                422,
+                f"{label}：当前状态 {current['status']}，未确认超差，"
+                "只收必超阈值且未裁定的题，整批退回",
+            )
+    for position, item in enumerate(body.items):
+        db.add(
+            models.ClaimItem(
+                position=position, paper_id=item.paper_id, question_id=item.question_id
+            )
+        )
+    for t in body.teachers:
+        db.add(models.ClaimTeacher(teacher_id=t.teacher_id, quota=t.quota))
+        for qid in t.question_ids:
+            db.add(models.ClaimTeacherCapability(teacher_id=t.teacher_id, question_id=qid))
+    db.commit()
+    return get_claim_list(db)
+
+
+@app.get("/claim-list", summary="查看领题清单：各项状态、老师额度用量、当前最多还能派几题")
+def get_claim_list(db: Session = Depends(get_db)):
+    state = build_claim_state(db)
+    order_by_item = {o.item_id: o for o in state["orders"]}
+    items = []
+    for item in state["items"]:
+        order = order_by_item.get(item.id)
+        entry = {
+            "position": item.position,
+            "paper_id": item.paper_id,
+            "question_id": item.question_id,
+            "status": "pending",
+            "claim": None,
+        }
+        if order is not None:
+            entry["status"] = "arbitrated" if order.status == "used" else "claimed"
+            entry["claim"] = {
+                "claim_id": order.id,
+                "teacher_id": order.teacher_id,
+                "claimed_at": order.created_at.isoformat(),
+            }
+        items.append(entry)
+    teachers = [
+        {
+            "teacher_id": t.teacher_id,
+            "question_ids": sorted(state["caps"].get(t.teacher_id, set())),
+            "quota": t.quota,
+            "used": state["usage"].get(t.teacher_id, 0),
+            "remaining": state["remaining"][t.teacher_id],
+        }
+        for t in state["teachers"]
+    ]
+    return {
+        "items": items,
+        "teachers": teachers,
+        "pending_count": len(state["pending"]),
+        "max_dispatchable": current_dispatch_limit(state),
+    }
+
+
+@app.post(
+    "/claims",
+    summary="支援老师领题：按清单顺序发第一道能领、且领后仍能达到可派上限的题",
+)
+def claim_next_item(
+    body: schemas.ClaimIn, response: Response, db: Session = Depends(get_db)
+):
+    with CLAIM_LOCK:  # 并发领取按生效顺序串行判断
+        if db.query(models.ClaimItem).count() == 0:
+            raise HTTPException(status.HTTP_409_CONFLICT, "尚未登记领题清单，请先 PUT /claim-list")
+        teacher = db.get(models.ClaimTeacher, body.teacher_id)
+        if teacher is None:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, f"老师 {body.teacher_id} 未登记为本轮支援老师"
+            )
+        state = build_claim_state(db)
+        ordered = [(item.id, state["eligible"][item.id]) for item in state["pending"]]
+        chosen, limit = logic.choose_claim_item(ordered, state["remaining"], body.teacher_id)
+        if chosen is None:  # 领不到就提示，额度照旧
+            remaining = state["remaining"].get(body.teacher_id, 0)
+            if not state["pending"]:
+                reason = "清单内题目均已领出，无题可领"
+            elif remaining <= 0:
+                reason = f"本轮额度 {teacher.quota} 题已用完，额度照旧"
+            elif not any(body.teacher_id in state["eligible"][i.id] for i in state["pending"]):
+                reason = "没有您可领的题（能裁题号不符，或您是该卷原评老师），额度照旧"
+            else:
+                reason = "领任何一道都会压低整体可派上限，本轮暂不派发，额度照旧"
+            return {
+                "claimed": False,
+                "message": reason,
+                "teacher_id": body.teacher_id,
+                "remaining_quota": remaining,
+                "pending_count": len(state["pending"]),
+                "max_dispatchable": limit,
+            }
+        item = next(i for i in state["pending"] if i.id == chosen)
+        order = models.ClaimOrder(item_id=item.id, teacher_id=body.teacher_id, status="active")
+        db.add(order)
+        db.commit()
+        response.status_code = status.HTTP_201_CREATED
+        return {
+            "claimed": True,
+            "claim_id": order.id,
+            "paper_id": item.paper_id,
+            "question_id": item.question_id,
+            "teacher_id": body.teacher_id,
+            "remaining_quota": state["remaining"][body.teacher_id] - 1,
+            "max_dispatchable_before": limit,
+        }
 
 
 # ---------------------------------------------------------------- 出总分与查询
